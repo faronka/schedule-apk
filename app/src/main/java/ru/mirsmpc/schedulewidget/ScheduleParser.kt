@@ -16,6 +16,12 @@ data class LessonItem(
     val teacher: String
 )
 
+data class CellInfo(
+    val subject: String,
+    val room: String,
+    val teacher: String
+)
+
 data class DaySchedule(
     val group: String,
     val dateLabel: String,
@@ -78,7 +84,7 @@ object ScheduleParser {
         }
         val bytes = conn.inputStream.use { it.readBytes() }
         val utf = String(bytes, Charsets.UTF_8)
-        return if (Regex("[а-яА-ЯёЁ]").containsMatchIn(utf)) utf
+        return if (Regex("""[а-яА-ЯёЁ]""").containsMatchIn(utf)) utf
         else String(bytes, Charset.forName("windows-1251"))
     }
 
@@ -89,75 +95,101 @@ object ScheduleParser {
             if (isTomorrow) add(Calendar.DAY_OF_MONTH, 1)
         }
 
-        val targetKey = SimpleDateFormat("dd.MM.yyyy", Locale.US).format(target.time)
-        val dow = target.get(Calendar.DAY_OF_WEEK)
-        val dayStr = daysRu[dow - 1]
-        val monStr = monthsRu[target.get(Calendar.MONTH)]
-        val dateLabel = if (isTomorrow) {
-            "🌙 Завтра, $dayStr, ${target.get(Calendar.DAY_OF_MONTH)} $monStr"
-        } else {
-            "📅 $dayStr, ${target.get(Calendar.DAY_OF_MONTH)} $monStr"
-        }
-
-        val groupMatch = Regex("Группа:\s*([^<\n\r]+)", RegexOption.IGNORE_CASE).find(html)
+        val groupMatch = Regex("""Группа:\s*([^<\n\r]+)""", RegexOption.IGNORE_CASE).find(html)
         val group = decodeEntities(groupMatch?.groupValues?.get(1) ?: "НИС 2-25").trim()
 
-        val bells = if (dow == Calendar.SATURDAY) bellsSaturday else bellsWeekday
-        val lessons = mutableListOf<LessonItem>()
+        val allDays = parseAllDays(html)
 
-        val trRegex = Regex("<tr[^>]*>(.*?)</tr>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-        val tdRegex = Regex("<t[dh][^>]*>(.*?)</t[dh]>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        var chosenCal = target
+        val chosenKey = SimpleDateFormat("dd.MM.yyyy", Locale.US).format(chosenCal.time)
+        var lessons = allDays[chosenKey] ?: emptyList()
 
-        var currentDate: String? = null
-        for (tr in trRegex.findAll(html)) {
-            val cells = tdRegex.findAll(tr.groupValues[1]).map { it.groupValues[1] }.toList()
-            if (cells.size < 2) continue
-
-            var idx = 0
-            val firstText = stripTags(cells[0])
-            val dateMatch = Regex("(\d{2}\.\d{2}\.\d{4})").find(firstText)
-            if (dateMatch != null) {
-                currentDate = dateMatch.groupValues[1]
-                idx = 1
+        if (lessons.isEmpty()) {
+            for (shift in 1..3) {
+                val probe = (target.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, shift) }
+                val probeKey = SimpleDateFormat("dd.MM.yyyy", Locale.US).format(probe.time)
+                val probeLessons = allDays[probeKey] ?: emptyList()
+                if (probeLessons.isNotEmpty()) {
+                    chosenCal = probe
+                    lessons = probeLessons
+                    break
+                }
             }
+        }
 
-            if (currentDate != targetKey || idx >= cells.size) continue
-            val pairText = stripTags(cells[idx]).replace("\s+".toRegex(), "")
-            if (!pairText.matches(Regex("[1-6]"))) continue
-            val pairNum = pairText.toInt()
-
-            val subLessons = cells.drop(idx + 1).mapNotNull { parseCell(it) }
-            if (subLessons.isEmpty()) continue
-
-            val unique = subLessons.distinctBy { "${it.first}|${it.second}|${it.third}" }
-            val subj = unique[0].first
-            val rooms = unique.mapNotNull { it.second.ifBlank { null } }.joinToString("/")
-            val teachers = unique.mapNotNull { it.third.ifBlank { null } }.joinToString(" / ")
-
-            lessons.add(
-                LessonItem(
-                    pair = pairNum,
-                    timeRange = bells[pairNum] ?: "--:--",
-                    subject = subj,
-                    room = rooms,
-                    teacher = teachers
-                )
-            )
+        val dow = chosenCal.get(Calendar.DAY_OF_WEEK)
+        val dayStr = daysRu[dow - 1]
+        val monStr = monthsRu[chosenCal.get(Calendar.MONTH)]
+        val sameDay = chosenCal.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR) &&
+            chosenCal.get(Calendar.YEAR) == now.get(Calendar.YEAR)
+        val dateLabel = if (sameDay) {
+            "📅 $dayStr, ${chosenCal.get(Calendar.DAY_OF_MONTH)} $monStr"
+        } else {
+            "🌙 $dayStr, ${chosenCal.get(Calendar.DAY_OF_MONTH)} $monStr"
         }
 
         val updated = SimpleDateFormat("HH:mm", Locale.getDefault()).format(now.time)
         return DaySchedule(group, dateLabel, updated, lessons)
     }
 
-    private fun parseCell(cellHtml: String): Triple<String, String, String>? {
+    private fun parseAllDays(html: String): Map<String, List<LessonItem>> {
+        val result = mutableMapOf<String, MutableList<LessonItem>>()
+        val trRegex = Regex("""<tr[^>]*>(.*?)</tr>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val tdRegex = Regex("""<t[dh][^>]*>(.*?)</t[dh]>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val dateFormat = SimpleDateFormat("dd.MM.yyyy", Locale.US)
+
+        var currentDate: String? = null
+        var currentBells = bellsWeekday
+        for (tr in trRegex.findAll(html)) {
+            val cells = tdRegex.findAll(tr.groupValues[1]).map { it.groupValues[1] }.toList()
+            if (cells.size < 2) continue
+
+            var idx = 0
+            val firstText = stripTags(cells[0])
+            val dateMatch = Regex("""(\d{2}\.\d{2}\.\d{4})""").find(firstText)
+            if (dateMatch != null) {
+                currentDate = dateMatch.groupValues[1]
+                val cal = Calendar.getInstance().apply {
+                    time = dateFormat.parse(currentDate!!) ?: time
+                }
+                currentBells = if (cal.get(Calendar.DAY_OF_WEEK) == Calendar.SATURDAY) bellsSaturday else bellsWeekday
+                idx = 1
+            }
+
+            val dayKey = currentDate ?: continue
+            if (idx >= cells.size) continue
+            val pairText = stripTags(cells[idx]).replace(Regex("""\s+"""), "")
+            if (!pairText.matches(Regex("""[1-6]"""))) continue
+            val pairNum = pairText.toInt()
+
+            val subLessons = cells.drop(idx + 1).mapNotNull { parseCell(it) }
+            if (subLessons.isEmpty()) continue
+
+            val unique = subLessons.distinctBy { "${it.subject}|${it.room}|${it.teacher}" }
+            val subj = unique[0].subject
+            val rooms = unique.mapNotNull { it.room.ifBlank { null } }.joinToString("/")
+            val teachers = unique.mapNotNull { it.teacher.ifBlank { null } }.joinToString(" / ")
+
+            result.getOrPut(dayKey) { mutableListOf() }.add(
+                LessonItem(
+                    pair = pairNum,
+                    timeRange = currentBells[pairNum] ?: "--:--",
+                    subject = subj,
+                    room = rooms,
+                    teacher = teachers
+                )
+            )
+        }
+        return result
+    }
+
+    private fun parseCell(cellHtml: String): CellInfo? {
         val withBreaks = cellHtml
-            .replace(Regex("<br\s*/?>", RegexOption.IGNORE_CASE), "
-")
-            .replace(Regex("</(p|div|a)>", RegexOption.IGNORE_CASE), "
-")
-        val lines = decodeEntities(withBreaks.replace(Regex("<[^>]+>"), " "))
+            .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("""</(p|div|a)>""", RegexOption.IGNORE_CASE), "\n")
+        val lines = decodeEntities(withBreaks.replace(Regex("""<[^>]+>"""), " "))
             .lines()
-            .map { it.replace(Regex("[ \t]+"), " ").trim() }
+            .map { it.replace(Regex("""[ \t]+"""), " ").trim() }
             .filter { it.isNotEmpty() }
         if (lines.isEmpty()) return null
 
@@ -171,26 +203,26 @@ object ScheduleParser {
 
         var subject = first
         var room = ""
-        val roomMatch = Regex("\s+((?:\d+/\d+[а-яА-Яa-zA-Z]?)|(?:М\s*с/з)|(?:М\d+)|(?:с/з))$").find(first)
+        val roomMatch = Regex("""\s+((?:\d+/\d+[а-яА-Яa-zA-Z]?)|(?:М\s*с/з)|(?:М\d+)|(?:с/з))$""").find(first)
         if (roomMatch != null) {
             room = roomMatch.groupValues[1].trim()
             subject = first.substring(0, roomMatch.range.first).trim()
         }
 
         if (teacher.isNotEmpty()) {
-            teacher = Regex("([А-ЯЁ][а-яё-]+)\s+([А-ЯЁ])[а-яё-]+\s+([А-ЯЁ])[а-яё-]+")
+            teacher = Regex("""([А-ЯЁ][а-яё-]+)\s+([А-ЯЁ])[а-яё-]+\s+([А-ЯЁ])[а-яё-]+""")
                 .replace(teacher, "$1 $2.$3.")
         }
 
-        return Triple(subject, room, teacher)
+        return CellInfo(subject, room, teacher)
     }
 
     private fun stripTags(html: String): String =
-        decodeEntities(html.replace(Regex("<[^>]+>"), " ")).replace(Regex("\s+"), " ").trim()
+        decodeEntities(html.replace(Regex("""<[^>]+>"""), " ")).replace(Regex("""\s+"""), " ").trim()
 
     private fun decodeEntities(s: String): String = s
         .replace("&nbsp;", " ", true)
         .replace("&middot;", "·", true)
-        .replace("&quot;", """, true)
+        .replace("&quot;", "\"", true)
         .replace("&amp;", "&", true)
 }
